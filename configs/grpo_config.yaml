@@ -1,0 +1,63 @@
+# Stage 2: Group Relative Policy Optimization (GRPO) configuration for Google Colab Pro A100 40GB
+seed: 42
+
+model:
+  base_model_name: "unsloth/Qwen2.5-Coder-7B-Instruct"
+  sft_adapter_path: "/content/drive/MyDrive/sql-r1-7b/adapters/sft_final"
+  max_seq_length: 2048
+  load_in_4bit: true
+  fast_inference: true
+  gpu_memory_utilization: 0.55
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  bias: "none"
+  use_gradient_checkpointing: "unsloth"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  train_path: "data/processed/grpo_train.jsonl"
+  hub_dataset_repo: null # Optional: fallback to HF Hub dataset if local JSONL does not exist
+
+grpo:
+  output_dir: "/content/drive/MyDrive/sql-r1-7b/checkpoints/grpo"
+  final_adapter_dir: "/content/drive/MyDrive/sql-r1-7b/adapters/grpo_final"
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 4
+  num_generations: 4
+  max_prompt_length: 1024
+  max_completion_length: 768
+  num_train_epochs: 1
+  max_steps: 500
+  learning_rate: 5.0e-6
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.08
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.99
+  max_grad_norm: 0.5
+  optim: "adamw_8bit"
+  temperature: 0.9
+  beta: 0.04
+  use_vllm: true
+  vllm_mode: "colocate"
+  logging_steps: 1
+  save_strategy: "steps"
+  save_steps: 50
+  save_total_limit: 4
+  report_to: "wandb"
+  run_name: "sql-r1-7b-stage2-grpo"
+
+hub:
+  push_to_hub: true
+  adapter_repo_suffix: "sql-r1-7b-grpo-adapter"
+  private: false

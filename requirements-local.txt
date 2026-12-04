@@ -1,0 +1,13 @@
+# Lightweight CPU-only local development, curation, evaluation, demo, and test dependencies.
+# Do NOT install CUDA-only packages (unsloth, vllm, bitsandbytes) in the local environment.
+datasets>=3.0.0
+pydantic>=2.7.0
+pyyaml>=6.0.1
+python-dotenv>=1.0.1
+openai>=1.50.0
+google-genai>=1.0.0
+tqdm>=4.66.0
+gradio>=5.0.0
+pytest>=8.3.0
+ruff>=0.8.0
+huggingface-hub>=0.25.0

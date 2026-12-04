@@ -1,0 +1,49 @@
+# Data curation configuration for SQL-R1-7B
+seed: 42
+
+primary_dataset:
+  repo_id: "gretelai/synthetic_text_to_sql"
+  split: "train"
+  # Allowed medium-to-hard SQL complexity categories (matched case-insensitively with normalized separators)
+  allowed_complexities:
+    - "multiple_joins"
+    - "subqueries"
+    - "aggregation"
+    - "window functions"
+    - "CTEs"
+    - "set operations"
+  # Categories prioritized for the GRPO hardest split
+  hard_complexities:
+    - "CTEs"
+    - "window functions"
+    - "multiple_joins"
+    - "subqueries"
+    - "set operations"
+  # Require verified queries to return at least 1 row when possible (set false to also allow verified empty-set queries)
+  require_non_empty_result: false
+  sqlite_timeout_seconds: 2.0
+
+external_benchmark:
+  repo_id: "xlangai/spider"
+  split: "validation"
+  schema_repo_id: "richardr1126/spider-schema"
+  schema_split: "train"
+  max_samples: 1034
+
+splits:
+  sft_train_size: 4000
+  grpo_train_size: 2000
+  val_internal_size: 500
+  dry_run_max_rows: 150
+
+output:
+  processed_dir: "data/processed"
+  sft_filename: "sft_train.jsonl"
+  grpo_filename: "grpo_train.jsonl"
+  val_internal_filename: "val_internal.jsonl"
+  val_spider_filename: "val_spider.jsonl"
+  stats_filename: "curation_stats.json"
+
+hub:
+  dataset_repo_suffix: "sql-r1-7b-dataset"
+  private: false

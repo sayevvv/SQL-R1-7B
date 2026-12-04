@@ -1,0 +1,43 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Data, artifacts, training outputs, checkpoints
+data/
+results/
+outputs/
+checkpoints/
+wandb/
+unsloth_compiled_cache/
+
+# Local model weights & quantized exports
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+models/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Notebooks & OS noise
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,48 @@
+# Benchmark evaluation configuration for SQL-R1-7B
+seed: 42
+
+paths:
+  default_input: "data/processed/val_internal.jsonl"
+  results_dir: "results"
+
+generation:
+  temperature: 0.0
+  top_p: 1.0
+  max_new_tokens: 768
+  max_retries: 3
+  retry_backoff_seconds: 2.0
+
+verification:
+  sqlite_timeout_seconds: 2.0
+  float_tol: 1.0e-4
+
+backends:
+  vllm_base_url: "http://127.0.0.1:8000/v1"
+  openai_default_model: "gpt-4o"
+  gemini_default_model: "gemini-2.5-pro"
+  hf_default_model: "unsloth/Qwen2.5-Coder-7B-Instruct"
+
+# Reference pricing in USD per 1,000,000 tokens for cost-per-10k-query estimation.
+# Self-hosted GPU entries approximate amortized A100 serving cost at typical vLLM throughput.
+pricing_per_1m_tokens:
+  default:
+    input: 0.0
+    output: 0.0
+  mock:
+    input: 0.0
+    output: 0.0
+  gpt-4o:
+    input: 2.50
+    output: 10.00
+  gpt-4o-mini:
+    input: 0.15
+    output: 0.60
+  gemini-2.5-pro:
+    input: 1.25
+    output: 10.00
+  gemini-2.5-flash:
+    input: 0.15
+    output: 0.60
+  vllm-7b-a100:
+    input: 0.03
+    output: 0.08

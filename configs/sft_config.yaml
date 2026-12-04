@@ -1,0 +1,55 @@
+# Stage 1: Supervised Fine-Tuning (SFT) configuration for Google Colab Pro A100 40GB
+seed: 42
+
+model:
+  base_model_name: "unsloth/Qwen2.5-Coder-7B-Instruct"
+  max_seq_length: 2048
+  load_in_4bit: true
+  dtype: null # Auto-detects bfloat16 on A100
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  bias: "none"
+  use_gradient_checkpointing: "unsloth"
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+
+data:
+  train_path: "data/processed/sft_train.jsonl"
+  val_path: "data/processed/val_internal.jsonl"
+  hub_dataset_repo: null # Optional: fallback to HF Hub dataset if local JSONL does not exist
+  dataset_text_field: "text"
+  packing: false
+
+training:
+  output_dir: "/content/drive/MyDrive/sql-r1-7b/checkpoints/sft"
+  final_adapter_dir: "/content/drive/MyDrive/sql-r1-7b/adapters/sft_final"
+  num_train_epochs: 2
+  per_device_train_batch_size: 4
+  per_device_eval_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 1.5e-4
+  lr_scheduler_type: "cosine"
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  optim: "adamw_8bit"
+  max_grad_norm: 1.0
+  logging_steps: 10
+  eval_steps: 100
+  save_steps: 100
+  save_total_limit: 3
+  report_to: "wandb"
+  run_name: "sql-r1-7b-stage1-sft"
+
+hub:
+  push_to_hub: true
+  adapter_repo_suffix: "sql-r1-7b-sft-adapter"
+  private: false

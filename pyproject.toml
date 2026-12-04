@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sql-r1-7b"
+version = "0.1.0"
+description = "Two-stage SFT + GRPO post-training pipeline for Qwen2.5-Coder-7B-Instruct with deterministic SQLite execution verification."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "SQL-R1-7B Maintainers" }
+]
+dependencies = [
+    "datasets>=3.0.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "python-dotenv>=1.0.1",
+    "tqdm>=4.66.0",
+    "huggingface-hub>=0.25.0",
+]
+
+[project.optional-dependencies]
+local = [
+    "openai>=1.50.0",
+    "google-genai>=1.0.0",
+    "gradio>=5.0.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests", "app"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "SIM", # flake8-simplify
+]
+ignore = [
+    "E501",  # handled by formatter / long SQL strings in prompts or fixtures
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sql_r1", "app"]
