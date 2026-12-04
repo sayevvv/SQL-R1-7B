@@ -20,6 +20,7 @@ import yaml
 from dotenv import load_dotenv
 from tqdm import tqdm
 
+from sql_r1.inference_engine import TestTimeConfig, run_test_time_inference
 from sql_r1.prompts import build_messages, build_sft_completion
 from sql_r1.verifier import (
     DEFAULT_FLOAT_TOLERANCE,
@@ -76,6 +77,17 @@ class InferenceBackend(abc.ABC):
             self.generate(msgs, sample)
             for msgs, sample in zip(batch_messages, batch_samples, strict=True)
         ]
+
+    def generate_candidates(
+        self,
+        messages: list[dict[str, str]],
+        sample: Mapping[str, Any],
+        *,
+        n: int = 1,
+        vote_temperature: float = 0.6,
+    ) -> list[GenerationOutput]:
+        """Generate `n` candidate completions (candidate 0 greedy, 1..n-1 sampled)."""
+        return [self.generate(messages, sample) for _ in range(max(1, n))]
 
 
 class MockBackend(InferenceBackend):
@@ -209,6 +221,58 @@ class OpenAICompatibleBackend(InferenceBackend):
                     )
                     time.sleep(sleep_s)
         raise RuntimeError(f"Inference failed after {self.max_retries} attempts: {last_exc}")
+
+    def generate_candidates(
+        self,
+        messages: list[dict[str, str]],
+        sample: Mapping[str, Any],
+        *,
+        n: int = 1,
+        vote_temperature: float = 0.6,
+    ) -> list[GenerationOutput]:
+        if n <= 1:
+            return [self.generate(messages, sample)]
+        results = [self.generate(messages, sample)]
+        sampled_count = n - 1
+        t0 = time.perf_counter()
+        response = self.client.chat.completions.create(
+            model=self.model_name,
+            messages=messages,  # type: ignore[arg-type]
+            temperature=vote_temperature,
+            top_p=0.9,
+            max_tokens=self.max_new_tokens,
+            n=sampled_count,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        per_cand_ms = elapsed_ms / max(1, len(response.choices))
+        usage = response.usage
+        in_toks = (
+            int(usage.prompt_tokens)
+            if usage and usage.prompt_tokens is not None
+            else _messages_token_estimate(messages)
+        )
+        total_out = (
+            int(usage.completion_tokens)
+            if usage and usage.completion_tokens is not None
+            else 0
+        )
+        for idx, choice in enumerate(response.choices):
+            text = choice.message.content or ""
+            out_toks = (
+                max(1, total_out // len(response.choices))
+                if total_out > 0
+                else estimate_token_count(text)
+            )
+            results.append(
+                GenerationOutput(
+                    text=text,
+                    latency_ms=per_cand_ms,
+                    input_tokens=in_toks if idx == 0 else 0,
+                    output_tokens=out_toks,
+                    model_name=self.model_name,
+                )
+            )
+        return results
 
 
 class GeminiBackend(InferenceBackend):
@@ -419,6 +483,67 @@ class LocalModelBackend(InferenceBackend):
                     text=text,
                     latency_ms=per_sample_ms,
                     input_tokens=in_toks,
+                    output_tokens=max(1, out_toks),
+                    model_name=self.model_name,
+                )
+            )
+        return results
+
+    def generate_candidates(
+        self,
+        messages: list[dict[str, str]],
+        sample: Mapping[str, Any],
+        *,
+        n: int = 1,
+        vote_temperature: float = 0.6,
+    ) -> list[GenerationOutput]:
+        """Generate candidate 0 greedily plus n-1 diverse sampled candidates in a single GPU batch."""
+        if n <= 1:
+            return [self.generate(messages, sample)]
+
+        results = [self.generate(messages, sample)]
+        sampled_n = n - 1
+        prompt_text = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        inputs = self.tokenizer(
+            prompt_text,
+            return_tensors="pt",
+            truncation=True,
+            max_length=1536,
+        )
+        device = next(self.model.parameters()).device
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        in_len = int(inputs["input_ids"].shape[-1])
+
+        t0 = time.perf_counter()
+        with self._torch.no_grad():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=True,
+                temperature=max(0.05, float(vote_temperature)),
+                top_p=0.9,
+                num_return_sequences=sampled_n,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        per_cand_ms = total_ms / max(1, sampled_n)
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id
+
+        for idx in range(outputs.shape[0]):
+            gen_ids = outputs[idx][in_len:]
+            out_toks = int(sum(1 for tid in gen_ids.tolist() if tid not in {pad_id, eos_id}))
+            text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
+            results.append(
+                GenerationOutput(
+                    text=text,
+                    latency_ms=per_cand_ms,
+                    input_tokens=in_len if idx == 0 else 0,
                     output_tokens=max(1, out_toks),
                     model_name=self.model_name,
                 )
@@ -651,6 +776,7 @@ def run_benchmark(
     output_price_per_1m: float = 0.0,
     max_samples: int | None = None,
     batch_size: int = 1,
+    test_time_config: TestTimeConfig | None = None,
     reset: bool = False,
 ) -> tuple[dict[str, Any], Path]:
     """Execute evaluation with row-by-row checkpointing and automatic resume."""
@@ -674,27 +800,57 @@ def run_benchmark(
         )
 
     pending = [s for s in samples if str(s["id"]) not in completed]
-    effective_bs = max(1, int(batch_size))
+    use_test_time = test_time_config is not None and (
+        test_time_config.best_of_n > 1
+        or test_time_config.self_debug_turns > 0
+        or test_time_config.schema_link_threshold > 0
+    )
+    effective_bs = 1 if use_test_time else max(1, int(batch_size))
     with predictions_path.open("a", encoding="utf-8") as out_fh:
         pbar = tqdm(total=len(pending), desc=f"Evaluating [{run_name}]")
         for start in range(0, len(pending), effective_bs):
             chunk = pending[start : start + effective_bs]
-            chunk_messages: list[list[dict[str, str]]] = []
-            for sample in chunk:
-                sql_context = str(sample.get("sql_context", ""))
-                question = str(sample.get("question", ""))
-                messages = sample.get("prompt")
-                if not isinstance(messages, list) or not messages:
-                    messages = build_messages(sql_context, question)
-                chunk_messages.append(messages)
+            tt_meta: list[dict[str, Any]] = []
+            if use_test_time and test_time_config is not None:
+                gens = []
+                for sample in chunk:
+                    tt_res = run_test_time_inference(backend, sample, test_time_config)
+                    gens.append(tt_res.selected)
+                    tt_meta.append(
+                        {
+                            "candidates_count": tt_res.candidates_count,
+                            "valid_candidates_count": tt_res.valid_candidates_count,
+                            "winning_cluster_votes": tt_res.winning_cluster_votes,
+                            "repair_turns_used": tt_res.repair_turns_used,
+                            "schema_was_pruned": tt_res.schema_was_pruned,
+                        }
+                    )
+            else:
+                chunk_messages: list[list[dict[str, str]]] = []
+                for sample in chunk:
+                    sql_context = str(sample.get("sql_context", ""))
+                    question = str(sample.get("question", ""))
+                    messages = sample.get("prompt")
+                    if not isinstance(messages, list) or not messages:
+                        messages = build_messages(sql_context, question)
+                    chunk_messages.append(messages)
+                    tt_meta.append(
+                        {
+                            "candidates_count": 1,
+                            "valid_candidates_count": 0,
+                            "winning_cluster_votes": 1,
+                            "repair_turns_used": 0,
+                            "schema_was_pruned": False,
+                        }
+                    )
 
-            gens = (
-                backend.generate_batch(chunk_messages, chunk)
-                if effective_bs > 1
-                else [backend.generate(chunk_messages[0], chunk[0])]
-            )
+                gens = (
+                    backend.generate_batch(chunk_messages, chunk)
+                    if effective_bs > 1
+                    else [backend.generate(chunk_messages[0], chunk[0])]
+                )
 
-            for sample, gen in zip(chunk, gens, strict=True):
+            for sample, gen, extra_tt in zip(chunk, gens, tt_meta, strict=True):
                 sid = str(sample["id"])
                 sql_context = str(sample.get("sql_context", ""))
                 question = str(sample.get("question", ""))
@@ -743,6 +899,7 @@ def run_benchmark(
                     "input_tokens": gen.input_tokens,
                     "output_tokens": gen.output_tokens,
                     "model_name": gen.model_name,
+                    **extra_tt,
                 }
                 out_fh.write(json.dumps(row_record, ensure_ascii=False) + "\n")
                 completed[sid] = row_record
@@ -910,6 +1067,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Batch size for local HF/Unsloth GPU inference (e.g. 8 or 16).",
     )
     parser.add_argument(
+        "--best-of-n",
+        type=int,
+        default=1,
+        help="Number of candidate SQL generations for Best-of-N execution voting (1 disables).",
+    )
+    parser.add_argument(
+        "--vote-temperature",
+        type=float,
+        default=0.6,
+        help="Sampling temperature for candidates 2..N in Best-of-N execution voting.",
+    )
+    parser.add_argument(
+        "--self-debug-turns",
+        type=int,
+        default=0,
+        help="Max execution-guided SQLite self-debugging repair turns per candidate.",
+    )
+    parser.add_argument(
+        "--schema-link-threshold",
+        type=int,
+        default=0,
+        help="Enable schema linking when DB table count exceeds this threshold (0 disables).",
+    )
+    parser.add_argument(
+        "--schema-link-max-tables",
+        type=int,
+        default=8,
+        help="Maximum tables retained after schema linking + FK expansion.",
+    )
+    parser.add_argument(
         "--reset",
         action="store_true",
         help="Discard any existing predictions.jsonl for this run_name instead of resuming.",
@@ -955,6 +1142,16 @@ def main(argv: list[str] | None = None) -> None:
     in_price, out_price = resolve_pricing(cfg, args.backend, backend.model_name)
     ver_cfg = cfg.get("verification", {})
 
+    tt_cfg = TestTimeConfig(
+        best_of_n=args.best_of_n,
+        vote_temperature=args.vote_temperature,
+        self_debug_turns=args.self_debug_turns,
+        schema_link_threshold=args.schema_link_threshold,
+        schema_link_max_tables=args.schema_link_max_tables,
+        timeout_seconds=float(ver_cfg.get("sqlite_timeout_seconds", DEFAULT_TIMEOUT_SECONDS)),
+        float_tol=float(ver_cfg.get("float_tol", DEFAULT_FLOAT_TOLERANCE)),
+    )
+
     run_benchmark(
         backend=backend,
         backend_name=args.backend,
@@ -967,6 +1164,7 @@ def main(argv: list[str] | None = None) -> None:
         output_price_per_1m=out_price,
         max_samples=args.max_samples,
         batch_size=args.batch_size,
+        test_time_config=tt_cfg,
         reset=args.reset,
     )
 

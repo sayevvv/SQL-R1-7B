@@ -95,6 +95,45 @@ def build_sft_messages(
     return messages
 
 
+def build_repair_messages(
+    base_messages: list[dict[str, str]],
+    failed_response: str,
+    *,
+    error_message: str | None = None,
+    hallucinated_tables: list[str] | None = None,
+    hallucinated_columns: list[str] | None = None,
+    valid_schema_summary: str | None = None,
+) -> list[dict[str, str]]:
+    """Construct a multi-turn execution-guided self-debugging prompt from SQLite verifier feedback."""
+    diagnostics: list[str] = []
+    if error_message:
+        diagnostics.append(f"- SQLite execution error: {error_message}")
+    if hallucinated_tables:
+        diagnostics.append(
+            f"- Non-existent tables referenced: {', '.join(hallucinated_tables)}"
+        )
+    if hallucinated_columns:
+        diagnostics.append(
+            f"- Non-existent columns referenced: {', '.join(hallucinated_columns)}"
+        )
+    if valid_schema_summary:
+        diagnostics.append(f"- Valid tables and columns:\n{valid_schema_summary}")
+    if not diagnostics:
+        diagnostics.append("- Previous output did not contain a valid executable <sql> block.")
+
+    feedback = (
+        "Your previous SQL query failed SQLite verification:\n"
+        + "\n".join(diagnostics)
+        + "\n\nFix the query using ONLY valid SQLite syntax and existing tables/columns. "
+        "Respond strictly with <reasoning>...</reasoning> followed by <sql>...</sql>."
+    )
+    return [
+        *base_messages,
+        {"role": "assistant", "content": failed_response},
+        {"role": "user", "content": feedback},
+    ]
+
+
 def extract_completion_text(completion: Any) -> str:
     """Extract raw assistant text from either a plain string or TRL conversational completion."""
     if completion is None:
