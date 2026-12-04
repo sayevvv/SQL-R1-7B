@@ -10,7 +10,7 @@ import os
 import random
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,8 +20,12 @@ from datasets import Dataset, DatasetDict, load_dataset
 from dotenv import load_dotenv
 from tqdm import tqdm
 
-from sql_r1.prompts import build_messages, build_sft_messages
-from sql_r1.verifier import execute_sql_in_memory
+from sql_r1.prompts import build_messages, build_sft_messages, parse_model_response
+from sql_r1.verifier import (
+    compare_execution_results,
+    execute_sql_in_memory,
+    extract_sql_references,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,8 @@ class CurationStats:
     duplicates_removed: int = 0
     complexity_breakdown: Counter[str] = field(default_factory=Counter)
     split_counts: dict[str, int] = field(default_factory=dict)
+    bird_scanned: int = 0
+    bird_passed: int = 0
     spider_count: int = 0
     spider_schema_verified: int = 0
 
@@ -69,6 +75,8 @@ class CurationStats:
             "duplicates_removed": self.duplicates_removed,
             "complexity_breakdown": dict(self.complexity_breakdown),
             "split_counts": dict(self.split_counts),
+            "bird_scanned": self.bird_scanned,
+            "bird_passed": self.bird_passed,
             "spider_count": self.spider_count,
             "spider_schema_verified": self.spider_schema_verified,
         }
@@ -191,6 +199,235 @@ def _synthesize_reasoning(question: str, sql: str, complexity: str) -> str:
     )
 
 
+def infer_sql_complexity(sql: str) -> str:
+    """Infer canonical SQL complexity label from query structure (used for BIRD-SQL rows)."""
+    upper = sql.upper()
+    if re.search(r"\bWITH\b", upper):
+        return "CTEs"
+    if re.search(r"\bOVER\s*\(", upper):
+        return "window functions"
+    if re.search(r"\b(?:UNION|INTERSECT|EXCEPT)\b", upper):
+        return "set operations"
+    if len(re.findall(r"\bSELECT\b", upper)) >= 2:
+        return "subqueries"
+    if len(re.findall(r"\bJOIN\b", upper)) >= 2:
+        return "multiple_joins"
+    if re.search(r"\b(?:GROUP\s+BY|HAVING|COUNT\s*\(|SUM\s*\(|AVG\s*\(|MIN\s*\(|MAX\s*\()", upper):
+        return "aggregation"
+    return "basic SQL"
+
+
+def build_structured_cot_reasoning(
+    sql_context: str,
+    question: str,
+    gold_sql: str,
+    complexity: str,
+    base_explanation: str = "",
+) -> str:
+    """Build a structured 4-step analytical Chain-of-Thought `<reasoning>` trace for SFT.
+
+    Prevents SFT reasoning collapse on multi-step queries (subqueries, window functions, CTEs)
+    by explicitly decomposing schema tables, join/nesting structure, filters/aggregates, and output.
+    """
+    refs = extract_sql_references(gold_sql)
+    upper = gold_sql.upper()
+
+    real_tables = sorted(t for t in refs.tables if t not in refs.cte_names)
+    table_list = ", ".join(real_tables) if real_tables else "the provided schema tables"
+    cte_note = (
+        f" using CTE(s) {', '.join(sorted(refs.cte_names))}" if refs.cte_names else ""
+    )
+
+    step1 = f"1. Schema & Tables: Use {table_list}{cte_note} matching only columns defined in the SQLite DDL."
+
+    join_count = len(re.findall(r"\bJOIN\b", upper))
+    select_count = len(re.findall(r"\bSELECT\b", upper))
+    struct_parts: list[str] = []
+    if refs.cte_names:
+        struct_parts.append("stage intermediate computations inside WITH CTEs")
+    if join_count >= 2:
+        struct_parts.append(f"combine {join_count + 1} table references via explicit JOIN keys")
+    elif join_count == 1:
+        struct_parts.append("join the two related tables on their key columns")
+    if select_count >= 2 and not refs.cte_names:
+        struct_parts.append("evaluate the nested subquery before applying the outer query condition")
+    if re.search(r"\b(?:UNION|INTERSECT|EXCEPT)\b", upper):
+        struct_parts.append("combine result sets with SQLite set operations")
+    step2 = (
+        "2. Query Structure: " + "; ".join(struct_parts) + "."
+        if struct_parts
+        else "2. Query Structure: Query the target table directly with clean SQLite syntax."
+    )
+
+    op_parts: list[str] = []
+    if re.search(r"\bWHERE\b", upper):
+        op_parts.append("apply WHERE row filters")
+    if re.search(r"\bGROUP\s+BY\b", upper):
+        op_parts.append("aggregate by GROUP BY keys")
+    if re.search(r"\bHAVING\b", upper):
+        op_parts.append("filter groups with HAVING")
+    if re.search(r"\bOVER\s*\(", upper):
+        op_parts.append("compute window functions using OVER (PARTITION BY / ORDER BY)")
+    if re.search(r"\bORDER\s+BY\b", upper):
+        op_parts.append("sort rows via ORDER BY")
+    if re.search(r"\bLIMIT\b", upper):
+        op_parts.append("cap returned rows with LIMIT")
+    step3 = (
+        "3. Logic & Operations: " + ", ".join(op_parts) + "."
+        if op_parts
+        else "3. Logic & Operations: Compute the requested scalar/aggregate expression directly."
+    )
+
+    summary = base_explanation.strip() or _synthesize_reasoning(question, gold_sql, complexity)
+    step4 = f"4. Target Output: {summary}"
+    return "\n".join((step1, step2, step3, step4))
+
+
+def curate_bird_records(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    allowed_complexities: Iterable[str],
+    hard_complexities: Iterable[str],
+    seen_hashes: set[str],
+    source_name: str = "xu3kev/BIRD-SQL-data-train",
+    timeout_seconds: float = 2.0,
+    structured_cot: bool = True,
+    max_raw_rows: int | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Curate SQLite-executable realistic business queries from BIRD-SQL (with evidence hints)."""
+    allowed_norm = {normalize_complexity_label(c) for c in allowed_complexities}
+    hard_norm = {normalize_complexity_label(c) for c in hard_complexities}
+    curated: list[dict[str, Any]] = []
+    scanned = 0
+    passed = 0
+
+    for idx, row in enumerate(rows):
+        if max_raw_rows is not None and idx >= max_raw_rows:
+            break
+        scanned += 1
+
+        question = str(row.get("question", "")).strip()
+        evidence = str(row.get("evidence", "")).strip()
+        sql_context = str(row.get("schema", row.get("sql_context", ""))).strip()
+        gold_sql = str(row.get("SQL", row.get("sql", ""))).strip()
+        db_id = str(row.get("db_id", "bird")).strip()
+        if not question or not sql_context or not gold_sql:
+            continue
+
+        full_question = f"{question}\nBusiness Evidence: {evidence}" if evidence else question
+        inferred_comp = infer_sql_complexity(gold_sql)
+        if allowed_norm and normalize_complexity_label(inferred_comp) not in allowed_norm:
+            continue
+
+        dedup_hash = compute_dedup_hash(sql_context, full_question)
+        if dedup_hash in seen_hashes:
+            continue
+
+        exec_res = execute_sql_in_memory(
+            sql_context,
+            gold_sql,
+            timeout_seconds=timeout_seconds,
+            read_only=True,
+        )
+        if not exec_res.success:
+            continue
+
+        seen_hashes.add(dedup_hash)
+        passed += 1
+        base_expl = f"Answer the BIRD '{db_id}' analytical query incorporating any business hints."
+        reasoning = (
+            build_structured_cot_reasoning(
+                sql_context, full_question, gold_sql, inferred_comp, base_expl
+            )
+            if structured_cot
+            else base_expl
+        )
+        diff_score = compute_difficulty_score(gold_sql, inferred_comp, hard_norm) + 0.5
+        curated.append(
+            {
+                "id": f"bird_{idx}_{db_id}",
+                "source": source_name,
+                "domain": db_id,
+                "sql_complexity": inferred_comp,
+                "difficulty_score": round(diff_score, 4),
+                "question": full_question,
+                "sql_context": sql_context,
+                "gold_sql": gold_sql,
+                "reasoning": reasoning,
+                "dedup_hash": dedup_hash,
+                "verified_row_count": len(exec_res.rows),
+                "prompt": build_messages(sql_context, full_question),
+                "messages": build_sft_messages(sql_context, full_question, reasoning, gold_sql),
+            }
+        )
+
+    return curated, scanned, passed
+
+
+def rejection_sample_cot(
+    backend: Any,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    candidates_per_sample: int = 4,
+    vote_temperature: float = 0.7,
+    min_reasoning_chars: int = 40,
+    timeout_seconds: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Rejection-sample step-by-step CoT traces verified by deterministic SQLite execution.
+
+    Generates candidate `<reasoning><sql>` trajectories for each hard training sample and retains
+    ONLY trajectories whose extracted SQL executes cleanly AND produces results equivalent to
+    `gold_sql`, replacing terse explanations with verified model-generated reasoning.
+    """
+    upgraded: list[dict[str, Any]] = []
+    for rec in records:
+        sql_context = str(rec["sql_context"])
+        question = str(rec["question"])
+        gold_sql = str(rec["gold_sql"])
+        gold_res = execute_sql_in_memory(sql_context, gold_sql, timeout_seconds=timeout_seconds)
+        if not gold_res.success:
+            continue
+
+        messages = rec.get("prompt") or build_messages(sql_context, question)
+        candidates = backend.generate_candidates(
+            messages,
+            rec,
+            n=max(1, candidates_per_sample),
+            vote_temperature=vote_temperature,
+        )
+
+        best_reasoning: str | None = None
+        best_sql: str | None = None
+        for cand in candidates:
+            parsed = parse_model_response(cand.text)
+            if not parsed.is_strict_format or not parsed.sql or not parsed.reasoning:
+                continue
+            if len(parsed.reasoning) < min_reasoning_chars:
+                continue
+            pred_res = execute_sql_in_memory(
+                sql_context,
+                parsed.sql,
+                timeout_seconds=timeout_seconds,
+            )
+            if not pred_res.success:
+                continue
+            if compare_execution_results(pred_res.rows, gold_res.rows, gold_sql=gold_sql) and (
+                best_reasoning is None or len(parsed.reasoning) > len(best_reasoning)
+            ):
+                best_reasoning = parsed.reasoning
+                best_sql = parsed.sql
+
+        if best_reasoning is not None and best_sql is not None:
+            new_rec = dict(rec)
+            new_rec["reasoning"] = best_reasoning
+            new_rec["messages"] = build_sft_messages(
+                sql_context, question, best_reasoning, best_sql
+            )
+            new_rec["rejection_sampled"] = True
+            upgraded.append(new_rec)
+    return upgraded
+
+
 def curate_primary_records(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -199,6 +436,7 @@ def curate_primary_records(
     source_name: str = "gretelai/synthetic_text_to_sql",
     timeout_seconds: float = 2.0,
     require_non_empty_result: bool = False,
+    structured_cot: bool = True,
     max_raw_rows: int | None = None,
     show_progress: bool = False,
 ) -> tuple[list[dict[str, Any]], CurationStats]:
@@ -276,10 +514,17 @@ def curate_primary_records(
             if col_map["reasoning"]
             else ""
         )
-        reasoning = raw_reasoning or _synthesize_reasoning(
-            question,
-            gold_sql,
-            raw_complexity or "complex",
+        comp_label = raw_complexity or "complex"
+        reasoning = (
+            build_structured_cot_reasoning(
+                sql_context,
+                question,
+                gold_sql,
+                comp_label,
+                base_explanation=raw_reasoning,
+            )
+            if structured_cot
+            else (raw_reasoning or _synthesize_reasoning(question, gold_sql, comp_label))
         )
         orig_id = str(row.get(col_map["id"], idx)) if col_map["id"] else str(idx)
         domain = str(row.get(col_map["domain"], "general")) if col_map["domain"] else "general"
@@ -312,6 +557,14 @@ def split_disjoint_datasets(
     grpo_target: int,
     val_target: int,
     seed: int = 42,
+    hard_complexities: Iterable[str] = (
+        "CTEs",
+        "window functions",
+        "multiple_joins",
+        "subqueries",
+        "set operations",
+    ),
+    min_hard_sft_share: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Deterministically partition curated records into strictly disjoint SFT, GRPO, and Val splits.
 
@@ -397,8 +650,23 @@ def split_disjoint_datasets(
 
     grpo_records = train_pool[:n_grpo]
     sft_pool = train_pool[n_grpo:]
-    rng.shuffle(sft_pool)
-    sft_records = sft_pool[:n_sft]
+
+    # Optionally ensure balanced hard-category representation inside SFT (preventing aggregation dominance)
+    hard_norm = {normalize_complexity_label(c) for c in hard_complexities}
+    if min_hard_sft_share > 0.0 and sft_pool:
+        hard_sft = [r for r in sft_pool if normalize_complexity_label(str(r.get("sql_complexity"))) in hard_norm]
+        easy_sft = [r for r in sft_pool if normalize_complexity_label(str(r.get("sql_complexity"))) not in hard_norm]
+        rng.shuffle(hard_sft)
+        rng.shuffle(easy_sft)
+        desired_hard = min(len(hard_sft), round(n_sft * min_hard_sft_share))
+        sft_records = hard_sft[:desired_hard] + easy_sft[: max(0, n_sft - desired_hard)]
+        if len(sft_records) < n_sft:
+            leftover = hard_sft[desired_hard:] + easy_sft[max(0, n_sft - desired_hard) :]
+            sft_records.extend(leftover[: n_sft - len(sft_records)])
+        rng.shuffle(sft_records)
+    else:
+        rng.shuffle(sft_pool)
+        sft_records = sft_pool[:n_sft]
     rng.shuffle(grpo_records)
 
     # 3. Hard zero-leakage invariant check
@@ -608,20 +876,24 @@ def run_data_prep(
 
     seed = int(cfg.get("seed", 42))
     primary_cfg = cfg["primary_dataset"]
+    bird_cfg = cfg.get("bird_dataset", {})
+    reasoning_cfg = cfg.get("reasoning", {})
     spider_cfg = cfg["external_benchmark"]
     splits_cfg = cfg["splits"]
     out_cfg = cfg["output"]
     hub_cfg = cfg.get("hub", {})
 
+    structured_cot = bool(reasoning_cfg.get("structured_cot", True))
     max_rows = int(splits_cfg.get("dry_run_max_rows", 150)) if dry_run else None
     use_streaming = dry_run
 
     logger.info(
-        "Loading primary dataset %s (split=%s, streaming=%s, max_rows=%s)",
+        "Loading primary dataset %s (split=%s, streaming=%s, max_rows=%s, structured_cot=%s)",
         primary_cfg["repo_id"],
         primary_cfg["split"],
         use_streaming,
         max_rows,
+        structured_cot,
     )
     primary_ds = load_dataset(
         primary_cfg["repo_id"],
@@ -636,9 +908,53 @@ def run_data_prep(
         source_name=primary_cfg["repo_id"],
         timeout_seconds=float(primary_cfg.get("sqlite_timeout_seconds", 2.0)),
         require_non_empty_result=bool(primary_cfg.get("require_non_empty_result", False)),
+        structured_cot=structured_cot,
         max_raw_rows=max_rows,
         show_progress=True,
     )
+
+    # Optionally mix realistic enterprise multi-table BIRD-SQL queries (with business evidence hints)
+    if bool(bird_cfg.get("enabled", False)):
+        bird_max = (
+            int(bird_cfg.get("dry_run_max_rows", 50))
+            if dry_run
+            else int(bird_cfg.get("max_samples", 1500))
+        )
+        try:
+            logger.info(
+                "Loading BIRD-SQL dataset %s (split=%s, max_rows=%d)",
+                bird_cfg["repo_id"],
+                bird_cfg.get("split", "train"),
+                bird_max,
+            )
+            bird_ds = load_dataset(
+                bird_cfg["repo_id"],
+                split=bird_cfg.get("split", "train"),
+                streaming=True,
+            )
+            seen_hashes = {r["dedup_hash"] for r in curated}
+            bird_curated, bird_scanned, bird_passed = curate_bird_records(
+                bird_ds,
+                allowed_complexities=primary_cfg["allowed_complexities"],
+                hard_complexities=primary_cfg["hard_complexities"],
+                seen_hashes=seen_hashes,
+                source_name=bird_cfg["repo_id"],
+                timeout_seconds=float(primary_cfg.get("sqlite_timeout_seconds", 2.0)),
+                structured_cot=structured_cot,
+                max_raw_rows=bird_max,
+            )
+            stats.bird_scanned = bird_scanned
+            stats.bird_passed = bird_passed
+            curated.extend(bird_curated)
+            for rec in bird_curated:
+                stats.complexity_breakdown[rec["sql_complexity"]] += 1
+            logger.info(
+                "BIRD-SQL curated: %d / %d SQLite-verified rows merged.",
+                bird_passed,
+                bird_scanned,
+            )
+        except Exception as exc:
+            logger.warning("BIRD-SQL mixing skipped due to load error: %s", exc)
 
     sft_records, grpo_records, val_internal_records = split_disjoint_datasets(
         curated,
@@ -646,6 +962,8 @@ def run_data_prep(
         grpo_target=int(splits_cfg["grpo_train_size"]),
         val_target=int(splits_cfg["val_internal_size"]),
         seed=seed,
+        hard_complexities=primary_cfg["hard_complexities"],
+        min_hard_sft_share=float(splits_cfg.get("min_hard_sft_share", 0.0)),
     )
 
     # Prepare external Spider validation benchmark
@@ -706,6 +1024,11 @@ def run_data_prep(
     logger.info("Duplicates removed      : %d", stats.duplicates_removed)
     logger.info("Complexity distribution : %s", dict(stats.complexity_breakdown))
     logger.info("Final zero-leakage split: %s", stats.split_counts)
+    logger.info(
+        "BIRD-SQL mixed rows     : %d / %d SQLite-verified",
+        stats.bird_passed,
+        stats.bird_scanned,
+    )
     logger.info(
         "Spider validation       : %d rows (%d schema-executable)",
         stats.spider_count,

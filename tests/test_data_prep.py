@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from sql_r1.data_prep import (
+    build_structured_cot_reasoning,
     compute_dedup_hash,
+    curate_bird_records,
     curate_primary_records,
+    infer_sql_complexity,
     prepare_spider_validation,
+    rejection_sample_cot,
     spider_schema_row_to_ddl,
     split_disjoint_datasets,
 )
+from sql_r1.eval_benchmark import GenerationOutput, InferenceBackend
+from sql_r1.prompts import build_sft_completion
 
 
 def _make_mock_gretel_rows() -> list[dict[str, str]]:
@@ -195,3 +201,94 @@ def test_spider_schema_conversion_and_formatting() -> None:
     assert verified == 1
     assert formatted[0]["schema_executable"] is True
     assert len(formatted[0]["prompt"]) == 2
+
+
+def test_structured_cot_and_bird_curation_with_dedup() -> None:
+    schema = (
+        "CREATE TABLE publisher (id INTEGER PRIMARY KEY, publisher_name TEXT);\n"
+        "CREATE TABLE game (id INTEGER PRIMARY KEY, publisher_id INTEGER, sales REAL);"
+    )
+    sql = (
+        "WITH top_pub AS (SELECT publisher_id, SUM(sales) AS total_s FROM game GROUP BY publisher_id) "
+        "SELECT p.publisher_name, RANK() OVER (ORDER BY t.total_s DESC) "
+        "FROM publisher p JOIN top_pub t ON p.id = t.publisher_id;"
+    )
+    assert infer_sql_complexity(sql) == "CTEs"
+    cot = build_structured_cot_reasoning(schema, "Rank publishers by total sales.", sql, "CTEs")
+    assert "1. Schema & Tables:" in cot
+    assert "2. Query Structure:" in cot
+    assert "3. Logic & Operations:" in cot
+    assert "4. Target Output:" in cot
+
+    bird_rows = [
+        {
+            "db_id": "video_games",
+            "question": "Rank publishers by total sales.",
+            "evidence": "total sales refers to SUM(sales)",
+            "SQL": sql,
+            "schema": schema,
+        },
+        # Invalid syntax BIRD row must be filtered out
+        {
+            "db_id": "video_games",
+            "question": "Broken BIRD query",
+            "evidence": "",
+            "SQL": "SELECT FROMM game;",
+            "schema": schema,
+        },
+    ]
+    seen: set[str] = set()
+    curated, scanned, passed = curate_bird_records(
+        bird_rows,
+        allowed_complexities=["CTEs", "window functions", "subqueries", "multiple_joins", "aggregation"],
+        hard_complexities=["CTEs", "window functions", "subqueries", "multiple_joins"],
+        seen_hashes=seen,
+    )
+    assert scanned == 2
+    assert passed == 1
+    assert "Business Evidence:" in curated[0]["question"]
+    assert "1. Schema & Tables:" in curated[0]["reasoning"]
+
+
+def test_rejection_sample_cot_keeps_only_verified_execution_matches() -> None:
+    ctx = "CREATE TABLE emp (id INT, sal REAL); INSERT INTO emp VALUES (1, 100.0), (2, 200.0);"
+    gold = "SELECT AVG(sal) FROM emp;"
+
+    class _StubSampler(InferenceBackend):
+        def __init__(self) -> None:
+            super().__init__(model_name="stub-sampler")
+
+        def generate(self, messages, sample):
+            return self.generate_candidates(messages, sample, n=1)[0]
+
+        def generate_candidates(self, messages, sample, *, n=1, vote_temperature=0.7):
+            cands = [
+                # Wrong SQL
+                build_sft_completion(
+                    "Step 1: Inspect emp table. Step 2: Compute wrong sum instead of average.",
+                    "SELECT SUM(sal) FROM emp;",
+                ),
+                # Verified exact match with multi-step reasoning
+                build_sft_completion(
+                    "Step 1: Inspect emp table with column sal. Step 2: Compute exact AVG(sal) in SQLite.",
+                    "SELECT AVG(sal) AS avg_salary FROM emp;",
+                ),
+            ]
+            return [
+                GenerationOutput(text=t, latency_ms=1.0, input_tokens=10, output_tokens=20, model_name="stub")
+                for t in cands[:n]
+            ]
+
+    records = [
+        {
+            "id": "r1",
+            "question": "Average employee salary?",
+            "sql_context": ctx,
+            "gold_sql": gold,
+            "reasoning": "Short",
+        }
+    ]
+    upgraded = rejection_sample_cot(_StubSampler(), records, candidates_per_sample=2)
+    assert len(upgraded) == 1
+    assert upgraded[0]["rejection_sampled"] is True
+    assert "Step 1: Inspect emp table with column sal" in upgraded[0]["reasoning"]

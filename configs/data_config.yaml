@@ -12,16 +12,27 @@ primary_dataset:
     - "window functions"
     - "CTEs"
     - "set operations"
-  # Categories prioritized for the GRPO hardest split
+  # Categories prioritized for the GRPO hardest split and SFT hard-category balance
   hard_complexities:
     - "CTEs"
     - "window functions"
     - "multiple_joins"
     - "subqueries"
     - "set operations"
-  # Require verified queries to return at least 1 row when possible (set false to also allow verified empty-set queries)
   require_non_empty_result: false
   sqlite_timeout_seconds: 2.0
+
+# Realistic enterprise/business multi-table SQLite queries from BIRD-SQL (with evidence hints)
+bird_dataset:
+  enabled: true
+  repo_id: "xu3kev/BIRD-SQL-data-train"
+  split: "train"
+  max_samples: 1500
+  dry_run_max_rows: 50
+
+reasoning:
+  # Generate structured 4-step analytical CoT traces instead of 1-sentence summaries
+  structured_cot: true
 
 external_benchmark:
   repo_id: "xlangai/spider"
@@ -34,6 +45,8 @@ splits:
   sft_train_size: 4000
   grpo_train_size: 2000
   val_internal_size: 500
+  # Guarantee hard multi-step categories are well represented inside SFT alongside aggregation
+  min_hard_sft_share: 0.40
   dry_run_max_rows: 150
 
 output:
