@@ -15,6 +15,7 @@ from datasets import Dataset, load_dataset
 from dotenv import load_dotenv
 
 from sql_r1.prompts import build_messages
+from sql_r1.schema_linker import link_schema
 from sql_r1.train_sft import find_latest_checkpoint
 from sql_r1.verifier import (
     correctness_reward_func,
@@ -49,7 +50,15 @@ def _filter_supported_kwargs(cls: type[Any], kwargs: dict[str, Any]) -> dict[str
     return filtered
 
 
-def _load_grpo_dataset(local_path: Path, hub_dataset_repo: str | None) -> Dataset:
+def _load_grpo_dataset(
+    local_path: Path,
+    hub_dataset_repo: str | None,
+    *,
+    curriculum_hard_first: bool = False,
+    schema_link_threshold: int = 6,
+    schema_link_max_tables: int = 6,
+    max_prompt_chars: int = 3400,
+) -> Dataset:
     if local_path.exists():
         records: list[dict[str, Any]] = []
         with local_path.open("r", encoding="utf-8") as fh:
@@ -67,21 +76,65 @@ def _load_grpo_dataset(local_path: Path, hub_dataset_repo: str | None) -> Datase
             f"GRPO dataset not found at {local_path} and no hub_dataset_repo specified."
         )
 
+    if curriculum_hard_first and "sql_complexity" in ds.column_names:
+        priority = {
+            "window functions": 0,
+            "subqueries": 1,
+            "ctes": 2,
+            "multiple_joins": 3,
+            "set operations": 4,
+            "aggregation": 5,
+        }
+        indices = sorted(
+            range(len(ds)),
+            key=lambda i: (
+                priority.get(str(ds[i].get("sql_complexity", "")).strip().lower(), 6),
+                -float(ds[i].get("difficulty_score", 0.0)),
+            ),
+        )
+        ds = ds.select(indices)
+        logger.info(
+            "Applied hard-first GRPO curriculum ordering (window functions -> subqueries -> CTEs -> joins)."
+        )
+
     # Ensure each row carries canonical prompt, sql_context, and gold_sql columns for reward_funcs
+    # Automatically schema-link very wide schemas (>6 tables) so prompts never overflow Unsloth RoPE cache
     def _ensure_columns(example: dict[str, Any]) -> dict[str, Any]:
         sql_context = str(example["sql_context"])
         question = str(example["question"])
         gold_sql = str(example.get("gold_sql", example.get("sql", "")))
-        prompt = example.get("prompt") or build_messages(sql_context, question)
+        link_res = link_schema(
+            sql_context,
+            question,
+            threshold_tables=schema_link_threshold,
+            max_tables=schema_link_max_tables,
+        )
+        prompt_ctx = link_res.pruned_context
+        prompt = (
+            build_messages(prompt_ctx, question)
+            if link_res.was_pruned or not example.get("prompt")
+            else example["prompt"]
+        )
         return {
             "prompt": prompt,
             "sql_context": sql_context,
             "gold_sql": gold_sql,
+            "_prompt_chars": len(prompt_ctx) + len(question),
         }
 
     keep_cols = {"prompt", "sql_context", "gold_sql", "id", "sql_complexity"}
     drop_cols = [c for c in ds.column_names if c not in keep_cols]
     ds = ds.map(_ensure_columns, remove_columns=drop_cols, desc="Preparing GRPO prompt columns")
+    before_len = len(ds)
+    ds = ds.filter(lambda ex: int(ex["_prompt_chars"]) <= max_prompt_chars)
+    ds = ds.remove_columns(["_prompt_chars"])
+    if len(ds) < before_len:
+        logger.info(
+            "Filtered %d oversized GRPO prompts (>%d chars) to protect GPU RoPE budget (%d remaining).",
+            before_len - len(ds),
+            max_prompt_chars,
+            len(ds),
+        )
     return ds
 
 
@@ -94,8 +147,10 @@ def run_grpo_training(
     train_path_override: Path | None = None,
     hub_dataset_repo_override: str | None = None,
     max_steps_override: int | None = None,
+    grad_accum_override: int | None = None,
     num_generations_override: int | None = None,
     max_completion_length_override: int | None = None,
+    curriculum_hard_first_override: bool | None = None,
     no_vllm: bool = False,
     no_push: bool = False,
     no_resume: bool = False,
@@ -161,6 +216,8 @@ def run_grpo_training(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
+    if getattr(model, "generation_config", None) is not None:
+        model.generation_config.max_length = None
 
     model = FastLanguageModel.get_peft_model(
         model,
@@ -192,7 +249,16 @@ def run_grpo_training(
             resume_ckpt,
         )
 
-    train_ds = _load_grpo_dataset(train_path, hub_ds_repo)
+    use_curriculum = (
+        curriculum_hard_first_override
+        if curriculum_hard_first_override is not None
+        else bool(data_cfg.get("curriculum_hard_first", False))
+    )
+    train_ds = _load_grpo_dataset(
+        train_path,
+        hub_ds_repo,
+        curriculum_hard_first=use_curriculum,
+    )
 
     # Four modular deterministic reward functions logged individually in Weights & Biases
     reward_funcs = [
@@ -206,7 +272,11 @@ def run_grpo_training(
     grpo_kwargs: dict[str, Any] = {
         "output_dir": str(output_dir),
         "per_device_train_batch_size": int(grpo_cfg.get("per_device_train_batch_size", 1)),
-        "gradient_accumulation_steps": int(grpo_cfg.get("gradient_accumulation_steps", 4)),
+        "gradient_accumulation_steps": int(
+            grad_accum_override
+            if grad_accum_override is not None
+            else grpo_cfg.get("gradient_accumulation_steps", 4)
+        ),
         "num_generations": int(
             num_generations_override
             if num_generations_override is not None
@@ -293,8 +363,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-path", type=Path, default=None, help="Override GRPO JSONL path.")
     parser.add_argument("--hub-dataset-repo", type=str, default=None, help="HF Hub dataset repo.")
     parser.add_argument("--max-steps", type=int, default=None, help="Override max GRPO steps.")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Override gradient accumulation.")
     parser.add_argument("--num-generations", type=int, default=None, help="Override num_generations.")
     parser.add_argument("--max-completion-length", type=int, default=None, help="Override max_completion_length.")
+    parser.add_argument(
+        "--curriculum-hard-first",
+        action="store_true",
+        default=None,
+        help="Order GRPO prompts prioritizing window functions, subqueries, and CTEs.",
+    )
     parser.add_argument("--no-vllm", action="store_true", help="Disable colocated vLLM rollouts.")
     parser.add_argument("--no-push", action="store_true", help="Disable pushing adapter to Hub.")
     parser.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints.")
@@ -315,8 +392,10 @@ def main(argv: list[str] | None = None) -> None:
         train_path_override=args.train_path,
         hub_dataset_repo_override=args.hub_dataset_repo,
         max_steps_override=args.max_steps,
+        grad_accum_override=args.grad_accum,
         num_generations_override=args.num_generations,
         max_completion_length_override=args.max_completion_length,
+        curriculum_hard_first_override=args.curriculum_hard_first,
         no_vllm=args.no_vllm,
         no_push=args.no_push,
         no_resume=args.no_resume,
